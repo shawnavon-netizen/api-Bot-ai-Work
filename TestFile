@@ -1,0 +1,551 @@
+/**
+ * @file    Suggestions editor container
+ */
+
+import React, { useReducer, useEffect, useRef } from 'react';
+import axios from 'axios';
+import { replaceSessionSuggestion } from '../../../shared-utilities/suggestions/index';
+import getUuid from '../../../shared-utilities/uuids/generateUuid.js';
+import SuggestionEditor from '../presentation/SuggestionEditor.js';
+import ErrorBoundary from '../../../shared-components/ErrorBoundary/index';
+import uiTools from '../../../shared-tools/uiTools.js';
+import ConfirmDialog from '../../../shared-components/ConfirmDialog/index';
+import { reorderAlphaNumeric } from '../../../shared-utilities/ordering';
+import getNewSuggestions from './../utils/manipulation/getNewSuggestionRow.ts';
+import getSystemDeleteMessage from './../utils/queries/getSystemDeleteMessage.ts';
+import hasDuplicateItems from './../utils/validation/hasDuplicateItems.ts';
+
+const defaultState = {
+	formErrorMessage: null,
+	scopeSuggestions: [],
+	mnem: null,
+	names: [],
+	name: '',
+	isLoading: true,
+	isUpdating: false,
+	enableSave: false,
+	disableMnem: false,
+	disableAdd: false,
+	displayDeleteConfirm: false,
+	suggestionIndex: null,
+	nameSpaceChange: false,
+	initialMnem: ''
+};
+
+/**
+ * Reducer function
+ * @param {object}
+ * @param {object}
+ * @returns {object}
+ */
+function reducer(state, action) {
+	switch (action.type) {
+		case 'setData':
+			return { ...state, ...action.payload };
+		default:
+			return state;
+	}
+}
+
+const SuggestionEditorContainer = (props) => {
+	const [state, dispatch] = useReducer(reducer, defaultState);
+
+	const prevEnableSaveRef = useRef(false);
+
+	// componentDidMount
+	useEffect(() => {
+		const { suggestions, mnem } = props;
+
+		if (mnem === 'urn:cubic-interactive:suggestion:nominal#type') {
+			dispatch({
+				type: 'setData',
+				payload: { disableMnem: true, disableAdd: true }
+			});
+		}
+
+		if (suggestions) {
+			const suggestionIndex = suggestions
+				.map((val) => val.id)
+				.indexOf(mnem);
+			const suggestionId = suggestions[suggestionIndex].id;
+
+			const scopeHashPos = suggestionId.lastIndexOf('#');
+			if (scopeHashPos === -1) {
+				console.error('Suggestion scope not found', suggestionId);
+			}
+
+			const scopeNamespace = mnem.replace('#', ':');
+			const url = `/api/default/suggestion('${scopeNamespace}')`;
+			const mnemVal = scopeNamespace.replace(
+				'urn:cubic-interactive:suggestion:',
+				''
+			);
+
+			axios
+				.get(url)
+				.then((response) => {
+					const compare = (a, b) => {
+						if (a.pri < b.pri) return -1;
+						if (a.pri > b.pri) return 1;
+						return 0;
+					};
+
+					const scopeSuggestions = response.data.value.map(
+						(currentVal) => {
+							currentVal.uuid = getUuid();
+							return currentVal;
+						}
+					);
+					scopeSuggestions.sort(compare);
+
+					dispatch({
+						type: 'setData',
+						payload: {
+							scopeSuggestions,
+							isLoading: false,
+							names: suggestions[suggestionIndex].locales,
+							name: suggestions[suggestionIndex].name,
+							mnem: mnemVal,
+							initialMnem: mnemVal
+						}
+					});
+				})
+				.catch((error) => {
+					dispatch({
+						type: 'setData',
+						payload: {
+							formErrorMessage:
+								localisedStrings.Suggestion_Loading,
+							isLoading: false
+						}
+					});
+					console.log(error);
+				});
+		}
+	}, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+	// componentDidUpdate — notify parent when enableSave first becomes true
+	useEffect(() => {
+		if (!prevEnableSaveRef.current && state.enableSave) {
+			props.setContentHasChanged();
+		}
+		prevEnableSaveRef.current = state.enableSave;
+	}, [state.enableSave]); // eslint-disable-line react-hooks/exhaustive-deps
+
+	/**
+	 * Handler for translation updates (for suggestion items)
+	 *
+	 * @param   {object}    React proxy event object
+	 * @param   {string}
+	 * @param   {string}
+	 * @param   {number}    Index of suggestion item
+	 */
+	const onChangeTranslation = (e, languageIso, fieldName, index) => {
+		const scopeSuggestions = structuredClone(state.scopeSuggestions);
+
+		if (fieldName === 'name') {
+			const names = state.names;
+			const langIndex = names
+				.map((val) => val.lang.toLowerCase())
+				.indexOf(languageIso.toLowerCase());
+
+			if (langIndex === -1) {
+				names.push({ lang: languageIso, name: e.target.value });
+			} else {
+				names[langIndex] = { lang: languageIso, name: e.target.value };
+			}
+
+			dispatch({ type: 'setData', payload: { names, enableSave: true } });
+		} else {
+			const item = scopeSuggestions[index];
+			const langIndex = item.locales
+				.map((val) => val.lang.toLowerCase())
+				.indexOf(languageIso.toLowerCase());
+
+			if (langIndex === -1) {
+				item.locales.push({ lang: languageIso, name: e.target.value });
+			} else {
+				item.locales[langIndex] = {
+					lang: languageIso,
+					name: e.target.value
+				};
+			}
+			scopeSuggestions[index] = item;
+
+			dispatch({
+				type: 'setData',
+				payload: { scopeSuggestions, enableSave: true }
+			});
+		}
+	};
+
+	/**
+	 * Add new suggestion item row
+	 */
+	const addSuggestionRow = () => {
+		const scopeSuggestions = getNewSuggestions(state.scopeSuggestions);
+		dispatch({ type: 'setData', payload: { scopeSuggestions } });
+	};
+
+	/*
+	 * Reorder rows (after being dragged/dropped)
+	 *
+	 * @param   {Array}     Suggestions
+	 * @param   {Number}    Row source index (ie where the dragged row started)
+	 * @param   {Number}    Row destination index (ie where the dragged row was dropped)
+	 */
+	const reorder = (list, startIndex, endIndex) => {
+		const result = structuredClone(list);
+		const [removed] = result.splice(startIndex, 1);
+		result.splice(endIndex, 0, removed);
+
+		for (let i = 0; i < result.length; i++) {
+			result[i].pri = i;
+		}
+
+		return result;
+	};
+
+	/*
+	 * Event handler for ending row dragging
+	 *
+	 * @param   {Object}    React Beautiful drag and drop helper object
+	 */
+	const onDragEnd = (result) => {
+		if (!result.destination) {
+			return;
+		}
+
+		const reorderedSuggestions = reorder(
+			state.scopeSuggestions,
+			result.source.index,
+			result.destination.index
+		);
+
+		dispatch({
+			type: 'setData',
+			payload: {
+				scopeSuggestions: reorderedSuggestions,
+				enableSave: true
+			}
+		});
+	};
+
+	/**
+	 * Change name/mnem for suggestion scope
+	 */
+	const handleMnemChange = (e) => {
+		if (e.target.value.includes('#')) {
+			dispatch({
+				type: 'setData',
+				payload: {
+					formErrorMessage:
+						localisedStrings.Setting_Suggestions_NoHashAllowed
+				}
+			});
+		} else {
+			dispatch({
+				type: 'setData',
+				payload: {
+					mnem: e.target.value,
+					enableSave: true,
+					formErrorMessage: null,
+					nameSpaceChange: true
+				}
+			});
+		}
+	};
+
+	const onCancel = () => {
+		dispatch({ type: 'setData', payload: { displayDeleteConfirm: false } });
+	};
+
+	const onDelete = () => {
+		const scopeSuggestions = structuredClone(state.scopeSuggestions);
+		const obj = scopeSuggestions[state.suggestionIndex];
+		const index = scopeSuggestions.indexOf(obj);
+		if (index > -1) {
+			scopeSuggestions.splice(index, 1);
+		}
+		dispatch({
+			type: 'setData',
+			payload: {
+				displayDeleteConfirm: false,
+				scopeSuggestions,
+				enableSave: true
+			}
+		});
+	};
+
+	/**
+	 * Delete suggestion item
+	 */
+	const handleSuggestionDelete = (e, suggestionIndex) => {
+		dispatch({
+			type: 'setData',
+			payload: { displayDeleteConfirm: true, suggestionIndex }
+		});
+	};
+
+	/**
+	 * Handle suggestion row name change (not translation)
+	 */
+	const handleSuggestionNameChange = (e, suggestionIndex, fieldName) => {
+		const defaultLang = document.documentElement.lang;
+
+		if (fieldName === 'name') {
+			const names = structuredClone(state.names);
+			const currentLangIndex = names
+				.map((val) => val.lang)
+				.indexOf(defaultLang);
+
+			if (currentLangIndex !== -1) {
+				names[currentLangIndex] = {
+					lang: defaultLang,
+					name: e.target.value
+				};
+			} else {
+				names.push({ lang: defaultLang, name: e.target.value });
+			}
+
+			const defaultLangIndex = names.map((val) => val.lang).indexOf('');
+			if (defaultLangIndex !== -1) {
+				names[defaultLangIndex] = { lang: '', name: e.target.value };
+			} else {
+				names.push({ lang: '', name: e.target.value });
+			}
+
+			dispatch({
+				type: 'setData',
+				payload: { names, name: e.target.value, enableSave: true }
+			});
+		} else if (fieldName === 'item-name') {
+			const scopeSuggestions = structuredClone(state.scopeSuggestions);
+
+			const currentLangIndex = scopeSuggestions[suggestionIndex].locales
+				.map((val) => val.lang)
+				.indexOf(defaultLang);
+			if (currentLangIndex !== -1) {
+				scopeSuggestions[suggestionIndex].locales[currentLangIndex] = {
+					lang: defaultLang,
+					name: e.target.value
+				};
+			} else {
+				scopeSuggestions[suggestionIndex].locales.push({
+					lang: defaultLang,
+					name: e.target.value
+				});
+			}
+
+			const defaultLangIndex = scopeSuggestions[suggestionIndex].locales
+				.map((val) => val.lang)
+				.indexOf('');
+			if (defaultLangIndex !== -1) {
+				scopeSuggestions[suggestionIndex].locales[defaultLangIndex] = {
+					lang: '',
+					name: e.target.value
+				};
+			} else {
+				scopeSuggestions[suggestionIndex].locales.push({
+					lang: '',
+					name: e.target.value
+				});
+			}
+
+			scopeSuggestions[suggestionIndex].name = e.target.value;
+			dispatch({
+				type: 'setData',
+				payload: { scopeSuggestions, enableSave: true }
+			});
+		}
+	};
+
+	/**
+	 * Handle suggestion row value change
+	 */
+	const handleSuggestionValueChange = (e, suggestionIndex) => {
+		const scopeSuggestions = structuredClone(state.scopeSuggestions);
+		scopeSuggestions[suggestionIndex].value = e.target.value;
+		scopeSuggestions[suggestionIndex].mnem = e.target.value;
+		dispatch({ type: 'setData', payload: { scopeSuggestions } });
+	};
+
+	/**
+	 * Handle suggestion colour change
+	 */
+	const handleColourChange = (colour, suggestionIndex) => {
+		const scopeSuggestions = structuredClone(state.scopeSuggestions);
+		scopeSuggestions[suggestionIndex]._rgb = colour;
+		dispatch({
+			type: 'setData',
+			payload: { scopeSuggestions, enableSave: true }
+		});
+	};
+
+	const setEnableSave = () => {
+		dispatch({ type: 'setData', payload: { enableSave: true } });
+	};
+
+	/**
+	 * Save suggestion
+	 */
+	const saveSuggestions = () => {
+		if (!state.scopeSuggestions.length) {
+			dispatch({
+				type: 'setData',
+				payload: {
+					formErrorMessage:
+						localisedStrings.Suggestion_Add_OneSuggestion
+				}
+			});
+			return;
+		}
+
+		if (hasDuplicateItems(state.scopeSuggestions)) {
+			dispatch({
+				type: 'setData',
+				payload: {
+					formErrorMessage:
+						localisedStrings.Settings_Suggestions_DuplicateSuggestionsWarning
+				}
+			});
+			return;
+		}
+
+		if (!uiTools.checkFormValidity('#suggestionEditorForm')) {
+			return;
+		}
+
+		dispatch({ type: 'setData', payload: { isUpdating: true } });
+
+		const url = '/api/default/Suggestion/fn.Set()';
+		const suggestions = structuredClone(state.scopeSuggestions);
+		const ns = `urn:cubic-interactive:suggestion:${state.mnem.replace(/ /g, '')}`;
+
+		if (state.nameSpaceChange && state.initialMnem !== state.mnem) {
+			let isDuplicateSuggestions = false;
+
+			props.uniqueSuggestionNamSpaces.forEach((namespace) => {
+				if (namespace.toLowerCase() === ns) {
+					isDuplicateSuggestions = true;
+				}
+			});
+
+			if (isDuplicateSuggestions) {
+				dispatch({
+					type: 'setData',
+					payload: {
+						formErrorMessage:
+							localisedStrings.Settings_DuplicateSuggestionNameSpaceMessage,
+						isUpdating: false
+					}
+				});
+				return;
+			}
+		}
+
+		const items = suggestions.map((currentVal) => {
+			delete currentVal['_changed_'];
+			delete currentVal['_created_'];
+			delete currentVal.name;
+			delete currentVal.uuid;
+			delete currentVal.isNewRow;
+			currentVal.ns = ns;
+			return currentVal;
+		});
+
+		const data = { ns, items, names: state.names };
+
+		axios
+			.post(url, data)
+			.then((response) => {
+				replaceSessionSuggestion(ns, response.data.value);
+				sessionStorage.clear();
+				props.onSave();
+			})
+			.catch((error) => {
+				const errorMessage = uiTools.errorMessage(error, false, false);
+				dispatch({
+					type: 'setData',
+					payload: {
+						formErrorMessage: errorMessage,
+						isUpdating: false,
+						nameSpaceChange: false
+					}
+				});
+			});
+	};
+
+	const sortSuggestion = (direction) => {
+		const scopeSuggestions = reorderAlphaNumeric(
+			structuredClone(state.scopeSuggestions),
+			'name',
+			direction
+		);
+
+		scopeSuggestions.map((d, i) => {
+			d.pri = i;
+		});
+
+		dispatch({
+			type: 'setData',
+			payload: { scopeSuggestions, enableSave: true }
+		});
+	};
+
+	const sortSuggestionAsc = () => sortSuggestion('asc');
+	const sortSuggestionDesc = () => sortSuggestion('desc');
+
+	const systemMessage = getSystemDeleteMessage(
+		props.isSystem,
+		state.scopeSuggestions
+	);
+
+	return (
+		<ErrorBoundary errorMessage={localisedStrings['Error']}>
+			<>
+				<ConfirmDialog
+					onCancel={onCancel}
+					onConfirm={onDelete}
+					display={state.displayDeleteConfirm}
+					confirmationMessage={
+						localisedStrings[
+							'Settings_Suggestion_Editor_Delete_Confirm'
+						]
+					}
+					type="delete"
+				/>
+
+				<SuggestionEditor
+					formErrorMessage={state.formErrorMessage}
+					scopeSuggestions={state.scopeSuggestions}
+					sortSuggestionAsc={sortSuggestionAsc}
+					sortSuggestionDesc={sortSuggestionDesc}
+					onDragEnd={onDragEnd}
+					mnem={state.mnem}
+					names={state.names}
+					name={state.name}
+					handleMnemChange={handleMnemChange}
+					isLoading={state.isLoading}
+					isUpdating={state.isUpdating}
+					enableSave={state.enableSave}
+					handleSuggestionNameChange={handleSuggestionNameChange}
+					handleSuggestionValueChange={handleSuggestionValueChange}
+					saveSuggestions={saveSuggestions}
+					addSuggestionRow={addSuggestionRow}
+					onChangeTranslation={onChangeTranslation}
+					handleSuggestionDelete={handleSuggestionDelete}
+					disableMnem={state.disableMnem}
+					disableAdd={state.disableAdd}
+					handleColourChange={handleColourChange}
+					supportsColour={props.supportsColour}
+					setEnableSave={setEnableSave}
+					isLocked={props.isLocked}
+					systemMessage={systemMessage}
+				/>
+			</>
+		</ErrorBoundary>
+	);
+};
+
+export default SuggestionEditorContainer;
